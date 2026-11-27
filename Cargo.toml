@@ -37,3 +37,7 @@ overflow-checks = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[bench]]
+name = "hot_paths"
+harness = false
