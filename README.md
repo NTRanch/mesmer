@@ -18,7 +18,7 @@ herself; the profile's envelope bounds every class, intensity,
 and grant; and a full disclosure log records everything
 delivered. The design is specified in `docs/PLAN.md`.
 
-Status: production 1.1.0, 2026-11-27 — canon, the consent gate,
+Status: 0.1.0 (development register), 2026-12-01 — canon, the consent gate,
 theme-pack delivery (bimbo glamour; subliminal submissive
 training), the standard engagement trigger, playlists with
 typed compounding, composite delivery, and concurrent sessions.
