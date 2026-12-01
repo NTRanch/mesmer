@@ -18,7 +18,12 @@ herself; the profile's envelope bounds every class, intensity,
 and grant; and a full disclosure log records everything
 delivered. The design is specified in `docs/PLAN.md`.
 
-Status: R1 (canon data + types) and R2 (the consent gate) in
-build, 2026-11-20.
+Status: 0.1.0 (development register), 2026-12-01 — canon, the consent gate,
+theme-pack delivery (bimbo glamour; subliminal submissive
+training), the standard engagement trigger, playlists with
+typed compounding, composite delivery, and concurrent sessions.
+Deployed on primo as a socket-activated systemd user service
+(`mesmer.socket` / `mesmer@.service`); the binary is
+`~/.local/bin/mesmer`.
 
 A Nice Thoughts Ranch project.

@@ -1,0 +1,39 @@
+[package]
+name = "mesmer"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "mesmer — a deterministic, consent-gated hypnosis content composer MCP server (Nice Thoughts Ranch). Production: canon + consent gate + theme packs + engagement trigger. Modern MCP era only (2026-07-28)."
+readme = "README.md"
+
+[workspace]
+members = ["."]
+resolver = "3"
+
+[lib]
+name = "mesmer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mesmer"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
+# Fleet pin (D-113): one rmcp version across every estate server;
+# bumps are single fleet events. Modern era only — see src/guard.rs.
+rmcp = { version = "=3.8.0", default-features = false, features = ["server"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[build-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
