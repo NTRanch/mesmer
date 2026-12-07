@@ -1,20 +1,33 @@
-//! Persistence: consent profiles as JSON files and the disclosure
-//! seam, under one data directory (`MESMER_DATA_DIR`).
+//! Persistence: consent profiles as JSON files under the data
+//! directory (`MESMER_DATA_DIR`) and the disclosure seam under
+//! the state directory (`MESMER_STATE_DIR`).
 //!
-//! Layout: `<dir>/profiles/<profile_id>.json` and the append-only
-//! `<dir>/disclosure.jsonl`. Profile ids are charset-validated
-//! ([`ProfileId`]), so a path built from one cannot leave
-//! `profiles/`. Writes are atomic (temp file + fsync + rename);
-//! disclosure lines are appended and synced one record at a time.
-//! The log records profile lifecycle and pre-delivery disclosures.
+//! Layout: `<data>/profiles/<profile_id>.json` and the append-only
+//! `<state>/disclosure.jsonl`. The roots coincide in the legacy
+//! single-directory layout ([`Store::open`]); the split layout
+//! ([`Store::open_split`]) files the log under the state class,
+//! per the XDG base-directory split. Profile ids are
+//! charset-validated ([`ProfileId`]), so a path built from one
+//! cannot leave `profiles/`. Writes are atomic (temp file +
+//! fsync + rename); disclosure lines are appended and synced one
+//! record at a time. The log records profile lifecycle and
+//! pre-delivery disclosures.
+//!
+//! Opening a split store migrates a pre-split disclosure log out
+//! of the data root (see [`migrate_disclosure_log`]): the move is
+//! hash-verified and recorded in `<state>/migrations.jsonl`, and
+//! an interrupted migration reconciles at the next open instead
+//! of corrupting either copy.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::canon::Canon;
 use crate::consent::{ConsentProfile, PlaylistDefinition, PlaylistId, ProfileId};
@@ -22,11 +35,19 @@ use crate::error::{MesmerError, MesmerResult};
 
 /// The env var naming the data directory.
 pub const DATA_DIR_ENV: &str = "MESMER_DATA_DIR";
+/// The env var naming the state directory (the disclosure log's
+/// home in the split layout).
+pub const STATE_DIR_ENV: &str = "MESMER_STATE_DIR";
 /// Largest profile file the store will read.
 const PROFILE_FILE_BYTES_MAX: u64 = 64 * 1024;
 /// Largest playlist file the store will read.
 const PLAYLIST_FILE_BYTES_MAX: u64 = 64 * 1024;
 const DISCLOSURE_FILE: &str = "disclosure.jsonl";
+const MIGRATIONS_FILE: &str = "migrations.jsonl";
+/// Chunk size for streaming hashes and copies during the
+/// disclosure-log migration: memory stays bounded by this,
+/// never by the log's size.
+const MIGRATION_CHUNK_BYTES: usize = 64 * 1024;
 const PROFILES_DIR: &str = "profiles";
 const PLAYLISTS_DIR: &str = "playlists";
 
@@ -58,6 +79,254 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> MesmerResult<()> {
     written
 }
 
+fn unix_now_s() -> MesmerResult<i64> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| MesmerError::new("MESMER-STORE-IO", format!("clock before epoch: {e}")))?;
+    i64::try_from(secs.as_secs())
+        .map_err(|_| MesmerError::new("MESMER-STORE-IO", "unix time overflows i64"))
+}
+
+/// Lowercase hex encoding (migration records name hashes).
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Stream-hash one file: (byte count, SHA-256 hex). Memory is
+/// bounded by [`MIGRATION_CHUNK_BYTES`], never by the file size.
+fn hash_file(path: &Path) -> MesmerResult<(u64, String)> {
+    let mut file = File::open(path).map_err(|e| io_error("cannot open for hashing", &e))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; MIGRATION_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| io_error("cannot read for hashing", &e))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total_bytes = total_bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| MesmerError::new("MESMER-STORE-IO", "file size overflows u64"))?;
+    }
+    Ok((total_bytes, hex_lower(&hasher.finalize())))
+}
+
+/// One migration act, as recorded in `<state>/migrations.jsonl`.
+#[derive(Serialize)]
+struct MigrationRecord<'a> {
+    at_unix_s: i64,
+    kind: &'a str,
+    from: String,
+    to: String,
+    bytes: u64,
+    sha256_before: &'a str,
+    sha256_after: String,
+}
+
+/// Append the record of one migration act and sync it. A
+/// migration that cannot be recorded refuses the open, the same
+/// fail-closed shape as a disclosure that cannot be recorded
+/// refusing a delivery.
+fn record_migration(state_root: &Path, record: &MigrationRecord<'_>) -> MesmerResult<()> {
+    let mut line = serde_json::to_string(record)
+        .map_err(|e| MesmerError::new("MESMER-STORE-IO", e.to_string()))?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state_root.join(MIGRATIONS_FILE))
+        .map_err(|e| io_error("cannot open migrations log", &e))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| io_error("cannot record migration", &e))?;
+    file.sync_data()
+        .map_err(|e| io_error("cannot sync migrations log", &e))
+}
+
+/// Move `from` to `to` (which does not exist), preserving bytes:
+/// rename, or — across filesystems — copy to a temp beside `to`,
+/// verify the temp against `expected_hash`, rename it into
+/// place, then remove the source. A failed copy leaves the
+/// source untouched and no partial file at `to`.
+fn move_verified(from: &Path, to: &Path, expected_hash: &str) -> MesmerResult<()> {
+    if fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let temp = to.with_extension("jsonl.mig-tmp");
+    let copied = (|| -> MesmerResult<()> {
+        let mut source = File::open(from).map_err(|e| io_error("cannot open log to move", &e))?;
+        let mut dest = File::create(&temp).map_err(|e| io_error("cannot create moved log", &e))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; MIGRATION_CHUNK_BYTES];
+        loop {
+            let read = source
+                .read(&mut buffer)
+                .map_err(|e| io_error("cannot read log to move", &e))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            dest.write_all(&buffer[..read])
+                .map_err(|e| io_error("cannot write moved log", &e))?;
+        }
+        if hex_lower(&hasher.finalize()) != expected_hash {
+            return Err(MesmerError::new(
+                "MESMER-STORE-IO",
+                "moved log failed hash verification",
+            ));
+        }
+        dest.sync_all()
+            .map_err(|e| io_error("cannot sync moved log", &e))?;
+        drop(dest);
+        fs::rename(&temp, to).map_err(|e| io_error("cannot commit moved log", &e))
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_file(&temp);
+        return copied;
+    }
+    fs::remove_file(from).map_err(|e| io_error("cannot remove log after move", &e))
+}
+
+/// Append `source` onto `dest`, verifying the appended bytes
+/// against `source_hash` and the resulting size against
+/// `dest_bytes_before + source_bytes`.
+fn append_file_verified(
+    source: &Path,
+    dest: &Path,
+    source_bytes: u64,
+    source_hash: &str,
+    dest_bytes_before: u64,
+) -> MesmerResult<()> {
+    let mut from = File::open(source).map_err(|e| io_error("cannot open log to merge", &e))?;
+    let mut to = OpenOptions::new()
+        .append(true)
+        .open(dest)
+        .map_err(|e| io_error("cannot open log to merge into", &e))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; MIGRATION_CHUNK_BYTES];
+    loop {
+        let read = from
+            .read(&mut buffer)
+            .map_err(|e| io_error("cannot read log to merge", &e))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        to.write_all(&buffer[..read])
+            .map_err(|e| io_error("cannot append merged log", &e))?;
+    }
+    if hex_lower(&hasher.finalize()) != source_hash {
+        return Err(MesmerError::new(
+            "MESMER-STORE-IO",
+            "merged log tail failed hash verification",
+        ));
+    }
+    to.sync_data()
+        .map_err(|e| io_error("cannot sync merged log", &e))?;
+    drop(to);
+    let merged_bytes = fs::metadata(dest)
+        .map_err(|e| io_error("cannot stat merged log", &e))?
+        .len();
+    let expected_bytes = dest_bytes_before
+        .checked_add(source_bytes)
+        .ok_or_else(|| MesmerError::new("MESMER-STORE-IO", "merged log size overflows u64"))?;
+    if merged_bytes != expected_bytes {
+        return Err(MesmerError::new(
+            "MESMER-STORE-IO",
+            "merged log size mismatch",
+        ));
+    }
+    Ok(())
+}
+
+/// Reconcile the disclosure log into the state root, once, at
+/// open. States (data-root log × state-root log):
+///
+/// - state present, data absent: the split layout already;
+///   nothing to do.
+/// - data present, state absent: the pre-split layout — move
+///   the log and verify the moved bytes against the pre-move
+///   hash.
+/// - both present, identical bytes: an interrupted copy left
+///   the duplicate — the state copy stands, the data copy is
+///   removed.
+/// - both present, differing: a pre-split binary appended after
+///   a migration — the data log's lines are appended to the
+///   state log (both are append-only records; nothing is
+///   dropped) and the data copy is removed.
+///
+/// Concurrent openers racing the move reconcile by re-check:
+/// the loser of the rename finds the state log already holding
+/// exactly the bytes it hashed and stands down unrecorded (the
+/// winner writes the record). Every completed act is recorded
+/// in `<state>/migrations.jsonl` with the hashes that verified
+/// it. Any failure refuses the open.
+fn migrate_disclosure_log(data_root: &Path, state_root: &Path) -> MesmerResult<()> {
+    if data_root == state_root {
+        return Ok(());
+    }
+    let data_log = data_root.join(DISCLOSURE_FILE);
+    let state_log = state_root.join(DISCLOSURE_FILE);
+    if !data_log.exists() {
+        return Ok(());
+    }
+    let (data_bytes, data_hash) = hash_file(&data_log)?;
+    let at_unix_s = unix_now_s()?;
+    let record = |kind: &'static str, sha256_after: String| {
+        record_migration(
+            state_root,
+            &MigrationRecord {
+                at_unix_s,
+                kind,
+                from: data_log.display().to_string(),
+                to: state_log.display().to_string(),
+                bytes: data_bytes,
+                sha256_before: &data_hash,
+                sha256_after,
+            },
+        )
+    };
+    if !state_log.exists() {
+        if let Err(e) = move_verified(&data_log, &state_log, &data_hash) {
+            // A concurrent opener may have completed the same
+            // move; stand down if the state log now holds
+            // exactly the bytes hashed above.
+            let raced = !data_log.exists()
+                && state_log.exists()
+                && matches!(hash_file(&state_log), Ok((_, h)) if h == data_hash);
+            if !raced {
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let (_, moved_hash) = hash_file(&state_log)?;
+        if moved_hash != data_hash {
+            return Err(MesmerError::new(
+                "MESMER-STORE-IO",
+                "disclosure log changed during migration move",
+            ));
+        }
+        return record("disclosure_log_moved", moved_hash);
+    }
+    let (state_bytes, state_hash) = hash_file(&state_log)?;
+    if state_hash == data_hash {
+        fs::remove_file(&data_log).map_err(|e| io_error("cannot remove migrated log copy", &e))?;
+        return record("disclosure_log_deduped", state_hash);
+    }
+    append_file_verified(&data_log, &state_log, data_bytes, &data_hash, state_bytes)?;
+    let (_, merged_hash) = hash_file(&state_log)?;
+    fs::remove_file(&data_log).map_err(|e| io_error("cannot remove merged log copy", &e))?;
+    record("disclosure_log_merged", merged_hash)
+}
+
 /// Events recorded by the append-only disclosure log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,27 +356,55 @@ pub struct DisclosureRecord<'a> {
     pub detail: Value,
 }
 
-/// The on-disk store. Owns nothing but its root path.
+/// The on-disk store. Owns nothing but its root paths: the
+/// data root (profiles, playlists) and the state root (the
+/// disclosure log). The two coincide in the legacy layout.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    state_root: PathBuf,
 }
 
 impl Store {
-    /// Open (creating if absent) a store rooted at `root`.
+    /// Open (creating if absent) a store rooted at `root`, in
+    /// the legacy single-directory layout: profiles and the
+    /// disclosure log share the root.
     pub fn open(root: impl Into<PathBuf>) -> MesmerResult<Store> {
         let root = root.into();
+        Store::open_split(root.clone(), root)
+    }
+
+    /// Open (creating if absent) a split store: profiles and
+    /// playlists under `data_root`, the disclosure log under
+    /// `state_root`. A pre-split disclosure log found in
+    /// `data_root` migrates to `state_root` before the store
+    /// serves (see [`migrate_disclosure_log`]); a migration
+    /// that cannot be verified refuses the open — a store that
+    /// cannot account for its disclosure log does not serve.
+    pub fn open_split(
+        data_root: impl Into<PathBuf>,
+        state_root: impl Into<PathBuf>,
+    ) -> MesmerResult<Store> {
+        let root = data_root.into();
+        let state_root = state_root.into();
         fs::create_dir_all(root.join(PROFILES_DIR))
             .map_err(|e| io_error("cannot create data dir", &e))?;
-        Ok(Store { root })
+        fs::create_dir_all(&state_root).map_err(|e| io_error("cannot create state dir", &e))?;
+        migrate_disclosure_log(&root, &state_root)?;
+        Ok(Store { root, state_root })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// The state root: the disclosure log's directory.
+    pub fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
     pub fn disclosure_path(&self) -> PathBuf {
-        self.root.join(DISCLOSURE_FILE)
+        self.state_root.join(DISCLOSURE_FILE)
     }
 
     fn profile_path(&self, id: &ProfileId) -> PathBuf {

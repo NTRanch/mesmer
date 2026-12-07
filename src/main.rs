@@ -1,7 +1,8 @@
 //! mesmer — MCP stdio server (thin shell over the `mesmer` lib).
 //!
 //! Startup: decode the build-validated embedded canon, open the store at
-//! `$MESMER_DATA_DIR`, then serve. Modern protocol era only
+//! `$MESMER_DATA_DIR` (disclosure log at `$MESMER_STATE_DIR` when set),
+//! then serve. Modern protocol era only
 //! (2026-07-28): `initialize` is refused at the stdio front door
 //! by the era guard with the typed `-32022` error.
 //!
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use mesmer::canon::Canon;
 use mesmer::guard;
 use mesmer::server::{MesmerServer, tools_list_json};
-use mesmer::store::{DATA_DIR_ENV, Store};
+use mesmer::store::{DATA_DIR_ENV, STATE_DIR_ENV, Store};
 use mesmer::tools::Mesmer;
 use rmcp::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -33,7 +34,13 @@ fn load_state() -> Result<Mesmer, String> {
             .map_err(|e| format!("compiled canon unreadable: {e}"))?;
     let dir = std::env::var_os(DATA_DIR_ENV)
         .ok_or_else(|| format!("{DATA_DIR_ENV} is not set; refusing to guess a data directory"))?;
-    let store = Store::open(dir).map_err(|e| format!("store refused: {e}"))?;
+    // The state dir is optional: unset keeps the legacy
+    // single-directory layout (the disclosure log beside the
+    // profiles). The deployed unit sets it to the XDG state
+    // home, which activates the split (and the one-time,
+    // hash-verified migration of a pre-split log).
+    let state_dir = std::env::var_os(STATE_DIR_ENV).unwrap_or_else(|| dir.clone());
+    let store = Store::open_split(dir, state_dir).map_err(|e| format!("store refused: {e}"))?;
     Ok(Mesmer::new(canon, store))
 }
 
