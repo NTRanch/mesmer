@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app;
 pub mod canon;
 pub mod consent;
 pub mod error;

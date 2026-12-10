@@ -953,6 +953,106 @@ pub fn canon_show(canon: &Canon) -> Value {
     })
 }
 
+/// The Apps board snapshot (SEP-1865 surface, `src/app.rs`):
+/// canon / theme-pack + session STATE, rendered at read time
+/// from the same functions the tools serve — `canon_show`,
+/// `theme_pack_show`, `consent_profile_get`, `playlist_show` —
+/// plus the in-memory session map.
+///
+/// HARD RULE (disclose-before-deliver): pack PAYLOADS never
+/// ride the board. `theme_pack_show`'s summary already omits
+/// affirmation lines; this projection additionally strips the
+/// fields that are payload or payload-adjacent — each pack's
+/// `disclosure` spec, each affirmation set's `cue_phrase`, and
+/// the engagement trigger's cue/prompt text (from both the
+/// canon view and the pack view). What remains is state: ids,
+/// labels, classes, bounds, grant flags, line counts, profile
+/// envelopes, playlist definitions and run positions, and
+/// open-session counters (never listener names or engagement
+/// contents).
+pub fn board_snapshot(state: &Mesmer) -> MesmerResult<Value> {
+    let mut canon = canon_show(&state.canon);
+    if let Some(object) = canon.as_object_mut() {
+        object.remove("engagement_trigger");
+    }
+    let mut packs_view = theme_show(state, &json!({}))?;
+    if let Some(object) = packs_view.as_object_mut() {
+        object.remove("engagement_trigger");
+    }
+    let mut packs = packs_view
+        .get("packs")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if let Some(list) = packs.as_array_mut() {
+        for pack in list {
+            let Some(object) = pack.as_object_mut() else {
+                continue;
+            };
+            object.remove("disclosure");
+            if let Some(sets) = object
+                .get_mut("affirmation_sets")
+                .and_then(Value::as_array_mut)
+            {
+                for set in sets {
+                    if let Some(set_object) = set.as_object_mut() {
+                        set_object.remove("cue_phrase");
+                    }
+                }
+            }
+        }
+    }
+    // Open sessions, in handle order, with the profiles they
+    // bind — counters and run bindings only.
+    let (session_views, profile_ids) = {
+        let sessions = state.sessions()?;
+        let mut handles: Vec<&String> = sessions.keys().collect();
+        handles.sort();
+        let mut views = Vec::new();
+        let mut ids: Vec<ProfileId> = Vec::new();
+        for handle in handles {
+            let session = &sessions[handle];
+            views.push(json!({
+                "handle": session.handle,
+                "profile_id": session.profile_id,
+                "deliveries": session.deliveries,
+                "engagement_responses": session.engagement.len(),
+                "run": session.run.as_ref().map(|r| json!({
+                    "playlist_id": r.playlist_id,
+                    "position": r.position,
+                })),
+            }));
+            if !ids.contains(&session.profile_id) {
+                ids.push(session.profile_id.clone());
+            }
+        }
+        (views, ids)
+    };
+    let mut profiles = Vec::new();
+    let mut playlists = Vec::new();
+    for profile_id in &profile_ids {
+        profiles.push(profile_get(
+            state,
+            &json!({"profile_id": profile_id.as_str()}),
+        )?);
+        for playlist_id in state.store.list_playlist_ids(profile_id)? {
+            playlists.push(playlist_show(
+                state,
+                &json!({
+                    "profile_id": profile_id.as_str(),
+                    "playlist_id": playlist_id.as_str(),
+                }),
+            )?);
+        }
+    }
+    Ok(json!({
+        "canon": canon,
+        "packs": packs,
+        "sessions": session_views,
+        "profiles": profiles,
+        "playlists": playlists,
+    }))
+}
+
 // ── Sessions as tools (1.1.0, playlists SPEC §4.4) ──────────────
 //
 // Owner ruling 2026-11-27: `session_open` and `session_close`
