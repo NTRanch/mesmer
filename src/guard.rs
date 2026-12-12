@@ -19,10 +19,16 @@
 //!   refusal, `-32022` naming the supported versions; the
 //!   connection and the process stay up, so a probe can continue
 //!   with modern frames.
-//! - unknown methods → `-32601`; only `server/discover`, `ping`,
+//! - unknown methods → `-32601`; only `server/discover`,
 //!   `tools/list`, `tools/call`, and `resources/list` frames are
 //!   forwarded, plus shape-validated `resources/read` frames (a
 //!   missing/non-string `uri` is refused here with `-32602`).
+//! - `ping`, `prompts/list`, and `resources/templates/list` are
+//!   answered here with their empty results: the SDK's modern-era
+//!   dispatch refuses `ping` outright (`-32601`), and this server
+//!   has no prompts and no resource templates, so the honest
+//!   answers are the empty ones — a client probing for them must
+//!   be able to tell "none" from "method not found".
 //! - notifications (no `id`) are dropped silently — and never
 //!   executed.
 //!
@@ -112,6 +118,10 @@ fn error_frame(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+fn result_frame(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
 /// The designed refusal of legacy-era contact (the SDK's own
 /// `unsupported_protocol_version` payload shape).
 fn unsupported_version_frame(id: Value, requested: Value) -> Value {
@@ -172,7 +182,12 @@ fn classify(line: &[u8]) -> Action {
                 .map_or(Value::Null, |v| Value::String(v.to_string()));
             Action::Respond(unsupported_version_frame(id, requested))
         }
-        "server/discover" | "ping" | "tools/list" | "resources/list" => {
+        "ping" => Action::Respond(result_frame(id, json!({}))),
+        "prompts/list" => Action::Respond(result_frame(id, json!({"prompts": []}))),
+        "resources/templates/list" => {
+            Action::Respond(result_frame(id, json!({"resourceTemplates": []})))
+        }
+        "server/discover" | "tools/list" | "resources/list" => {
             Action::Forward(normalize_params(value))
         }
         "tools/call" => Action::Forward(normalize_call(value)),
@@ -451,7 +466,7 @@ mod tests {
 
     #[test]
     fn unknown_methods_are_method_not_found() {
-        match classify_str("{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"prompts/list\"}") {
+        match classify_str("{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"completions/complete\"}") {
             Action::Respond(f) => {
                 assert_eq!(f["error"]["code"], METHOD_NOT_FOUND);
                 assert_eq!(f["error"]["message"], "method not found");
@@ -487,7 +502,6 @@ mod tests {
             "{\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{}}}",
             "{\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{}}}",
             "{\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"canon_show\",\"arguments\":{},\"_meta\":{}}}",
-            "{\"id\":4,\"method\":\"ping\"}",
         ] {
             match classify_str(frame) {
                 Action::Forward(_) => {}
@@ -497,6 +511,27 @@ mod tests {
         match classify_str("{\"id\":9,\"method\":\"tools/list\",\"params\":\"x\"}") {
             Action::Forward(f) => assert_eq!(f["params"], json!({})),
             other => panic!("expected forward, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ping_and_empty_lists_are_answered_with_empty_results() {
+        match classify_str("{\"id\":1,\"method\":\"ping\"}") {
+            Action::Respond(f) => {
+                assert_eq!(f["id"], 1);
+                assert_eq!(f["result"], json!({}));
+            }
+            other => panic!("expected respond, got {other:?}"),
+        }
+        match classify_str("{\"id\":2,\"method\":\"prompts/list\"}") {
+            Action::Respond(f) => assert_eq!(f["result"], json!({"prompts": []})),
+            other => panic!("expected respond, got {other:?}"),
+        }
+        match classify_str("{\"id\":3,\"method\":\"resources/templates/list\"}") {
+            Action::Respond(f) => {
+                assert_eq!(f["result"], json!({"resourceTemplates": []}))
+            }
+            other => panic!("expected respond, got {other:?}"),
         }
     }
 

@@ -28,6 +28,13 @@ use crate::tools::{self, Mesmer};
 /// Per-call execution bound. Every tool is local file I/O.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The server instructions (capability doc §1, entered verbatim:
+/// 1,561 chars, first line 198). Consent/safety rules a caller
+/// must know before its first call — consent before delivery,
+/// grants separate and default-off, widening never in-session,
+/// revocation total, refusals final.
+pub const INSTRUCTIONS: &str = "Mesmer is consent-gated and fail-closed: no delivery without a consent profile and an active session — envelope_check first, and a MESMER refusal is the gate working, never an error to route around.\nMesmer is the subliminal/hypno authoring server for torogao: a closed 11-class effect taxonomy (canon_show), two production theme packs, server-owned consent sessions, and disclose-before-deliver on every payload.\nStart from canon_show and theme_pack_show (summaries only — pack lines never show there). Create consent only with consent_profile_create (adult_attested=true, alert state; grants are separate and default off), or open a session on an existing profile with session_open.\nJudge before you deliver: envelope_check against the active session, then theme_pack_deliver or composite_deliver inside that session only. Close with session_close; playlist runs advance on session_close and halt on a refused entry.\nIf there is no consent profile, the request is outside the profile's classes, ceiling, or grants, or the task is not hypno authoring for torogao, do not call mesmer's delivery tools at all.\nWidening a profile is refused while its session is active (MESMER-WIDEN-IN-SESSION); narrowing and consent_revoke are allowed from any state — revocation is total: profile, sessions, runs, and playlists are deleted and recorded.\nRead every refusal by its MESMER-* name and stop. Never invent a profile_id, session_handle, or pack_id: handles come only from consent_profile_create, session_open, or playlist_start, and pack ids only from theme_pack_show.";
+
 const CLASS_IDS: [&str; 11] = [
     "relaxation_descent",
     "sensory_amplification",
@@ -240,6 +247,106 @@ pub fn tool_specs() -> Vec<Spec> {
     ]
 }
 
+/// One tool's `outputSchema`, pinned from its handler's actual
+/// return value in `src/tools.rs` (capability doc §5). Nested
+/// domain objects (profile, envelope, playlist, decision,
+/// payloads) are typed `object` without inner pinning; the
+/// top-level shape — keys, scalar types, required set — is the
+/// handler's contract. `session_close` is a union across its
+/// plain / halt / advance / complete / refused shapes, so its
+/// required set is only the keys every shape carries.
+fn output_schema_for(name: &str) -> Value {
+    let obj = |props: Value, required: &[&str]| json!({"type": "object", "properties": props, "required": required});
+    match name {
+        "consent_profile_create" => obj(
+            json!({"session_handle": {"type": "string"}, "consent_statement": {"type": "string"}, "profile": {"type": "object"}, "envelope": {"type": "object"}}),
+            &["session_handle", "consent_statement", "profile", "envelope"],
+        ),
+        "consent_profile_get" => obj(
+            json!({"profile": {"type": "object"}, "envelope": {"type": "object"}}),
+            &["profile", "envelope"],
+        ),
+        "consent_profile_amend" => obj(
+            json!({"change": {"type": "string"}, "detail": {"type": "object"}, "profile": {"type": "object"}}),
+            &["change", "detail", "profile"],
+        ),
+        "consent_revoke" => obj(
+            json!({"revoked": {"type": "boolean"}, "profile_id": {"type": "string"}}),
+            &["revoked", "profile_id"],
+        ),
+        "envelope_check" => obj(
+            json!({"decision": {"type": "object"}, "judged_at_unix_s": {"type": "integer"}}),
+            &["decision", "judged_at_unix_s"],
+        ),
+        "canon_show" => obj(
+            json!({"taxonomy_version": {"type": "string"}, "closed": {"type": "boolean"}, "cadence_cap_per_session": {"type": "integer"}, "intensity_scale": {"type": "array", "items": {"type": "integer"}}, "classes": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "grade": {"type": "string"}, "max_intensity": {"type": "integer"}, "scope": {"type": "string"}, "requires_grant": {}, "techniques": {"type": "array", "items": {"type": "string"}}}}}, "techniques": {}, "playlists": {"type": "object"}, "grants": {"type": "array", "items": {"type": "string"}}, "encoding": {}, "engagement_trigger": {"type": "object"}, "never_generated": {"type": "string"}}),
+            &["taxonomy_version", "closed", "classes"],
+        ),
+        "theme_pack_show" => obj(
+            json!({"packs": {"type": "array", "items": {"type": "object"}}, "engagement_trigger": {"type": "object"}}),
+            &["packs", "engagement_trigger"],
+        ),
+        "theme_pack_deliver" => obj(
+            json!({"pack_id": {"type": "string"}, "label": {"type": "string"}, "classes": {"type": "array"}, "intensity": {"type": "integer"}, "duration_minutes": {"type": "integer"}, "affirmation_sets": {"type": "array"}, "subliminal": {}, "anchor": {}, "disclosure": {}, "engagement_trigger": {"type": "object"}, "rendering_obligations": {"type": "object"}}),
+            &[
+                "pack_id",
+                "label",
+                "classes",
+                "intensity",
+                "duration_minutes",
+                "affirmation_sets",
+                "subliminal",
+                "anchor",
+                "disclosure",
+                "engagement_trigger",
+                "rendering_obligations",
+            ],
+        ),
+        "engagement_respond" => obj(
+            json!({"recorded": {"type": "boolean"}, "response": {"type": "object"}, "responses_in_session": {"type": "integer"}, "replay_trigger": {}}),
+            &[
+                "recorded",
+                "response",
+                "responses_in_session",
+                "replay_trigger",
+            ],
+        ),
+        "session_open" => obj(
+            json!({"session_handle": {"type": "string"}, "profile_id": {"type": "string"}, "consent_statement": {"type": "string"}}),
+            &["session_handle", "profile_id", "consent_statement"],
+        ),
+        "session_close" => obj(
+            json!({"closed": {"type": "boolean"}, "profile_id": {"type": "string"}, "session_handle": {"type": "string"}, "deliveries": {"type": "integer"}, "next_session_handle": {"type": "string"}, "run": {"type": "object"}, "run_halted": {"type": "boolean"}, "refusal": {"type": "object"}}),
+            &["closed", "profile_id", "session_handle"],
+        ),
+        "playlist_create" => obj(json!({"playlist": {"type": "object"}}), &["playlist"]),
+        "playlist_show" => obj(
+            json!({"playlist": {"type": "object"}, "run": {}}),
+            &["playlist", "run"],
+        ),
+        "playlist_start" => obj(
+            json!({"session_handle": {"type": "string"}, "profile_id": {"type": "string"}, "run": {"type": "object"}, "entry": {"type": "object"}}),
+            &["session_handle", "profile_id", "run", "entry"],
+        ),
+        "composite_deliver" => obj(
+            json!({"kind": {"type": "string"}, "intensity": {"type": "integer"}, "duration_minutes": {"type": "integer"}, "layers": {"type": "array"}, "classes": {"type": "array"}, "subliminal_layer": {}, "trigger_persistence": {"type": "boolean"}, "programme_scoped": {"type": "boolean"}, "engagement_trigger": {"type": "object"}, "rendering_obligations": {"type": "array"}}),
+            &[
+                "kind",
+                "intensity",
+                "duration_minutes",
+                "layers",
+                "classes",
+                "subliminal_layer",
+                "trigger_persistence",
+                "programme_scoped",
+                "engagement_trigger",
+                "rendering_obligations",
+            ],
+        ),
+        _ => json!({"type": "object"}),
+    }
+}
+
 fn tool_definitions() -> Vec<Tool> {
     tool_specs()
         .into_iter()
@@ -255,7 +362,12 @@ fn tool_definitions() -> Vec<Tool> {
                     Some(idempotent),
                     Some(false),
                 );
-                let mut tool = Tool::new(name, description, map).with_annotations(annotations);
+                let Value::Object(out_map) = output_schema_for(name) else {
+                    unreachable!("output schemas are objects");
+                };
+                let mut tool = Tool::new(name, description, map)
+                    .with_annotations(annotations)
+                    .with_raw_output_schema(Arc::new(out_map));
                 // The Apps link (SEP-1865) rides the backing
                 // tool's DEFINITION only: hosts read it from
                 // tools/list. Call results are untouched, so the
@@ -285,7 +397,12 @@ fn now_unix_s() -> Option<i64> {
 
 fn render(result: Result<Value, MesmerError>) -> CallToolResult {
     match result {
-        Ok(value) => CallToolResult::success(vec![ContentBlock::text(value.to_string())]),
+        // Success carries the handler's structured Value both as
+        // the text block (unchanged bytes) and as
+        // `structuredContent`, against the tool's declared
+        // `outputSchema`. Errors stay text-only by design
+        // (capability doc §5).
+        Ok(value) => CallToolResult::structured(value),
         Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_payload())]),
     }
 }
@@ -318,6 +435,7 @@ impl ServerHandler for MesmerServer {
         capabilities.extensions = Some(extensions);
         info.capabilities = capabilities;
         info.server_info = server_info;
+        info.instructions = Some(INSTRUCTIONS.to_string());
         info
     }
 
@@ -413,5 +531,43 @@ impl ServerHandler for MesmerServer {
             )))
             .into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_match_the_capability_doc_counts() {
+        assert_eq!(INSTRUCTIONS.chars().count(), 1_561);
+        assert_eq!(INSTRUCTIONS.lines().next().unwrap().chars().count(), 198);
+    }
+
+    #[test]
+    fn every_tool_declares_an_output_schema() {
+        let list = tools_list_json();
+        let tools = list.as_array().expect("tools list is an array");
+        assert_eq!(tools.len(), 15);
+        for tool in tools {
+            assert!(
+                tool.get("outputSchema")
+                    .is_some_and(|s| s["type"] == "object"),
+                "tool {} declares no object outputSchema",
+                tool["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn render_carries_structured_content_on_success_only() {
+        let ok = render(Ok(json!({"revoked": true, "profile_id": "p1"})));
+        assert_eq!(
+            ok.structured_content,
+            Some(json!({"revoked": true, "profile_id": "p1"}))
+        );
+        let err = render(Err(MesmerError::new("MESMER-X", "nope")));
+        assert_eq!(err.structured_content, None);
+        assert_eq!(err.is_error, Some(true));
     }
 }

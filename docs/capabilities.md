@@ -413,6 +413,8 @@
 
 ## 6. Gaps summary — the backlog this doc creates, ordered by value
 
+- **Landed (feature wave 2026-12-11, branch `pax/mesmer-mcp-features-20261211`):** gaps 1-3 below are closed on that branch — instructions wired verbatim in `get_info` (`INSTRUCTIONS` in `src/server.rs`, live-probed: present, 1,561 chars, first line 198); the guard answers `ping` with `{}`, `prompts/list` with `{"prompts": []}`, and `resources/templates/list` with `{"resourceTemplates": []}` (`src/guard.rs` — guard-level because rmcp 3.8's modern-era dispatch refuses `ping` outright); `render()` returns `CallToolResult::structured`, and all 15 tools declare `outputSchema` pinned from their handlers' actual returns (`output_schema_for` in `src/server.rs`; `session_close`'s required set is the intersection of its five return shapes). Gaps 4 and 5 are **carried**, not cured: the `server.json` fix is a metadata line in a file this lane did not otherwise touch, and the `session_handle` type change alters refusal behaviour for a missing handle (serde input error vs the typed invalid-session refusal), so both wait for their own ruling. Battery on the branch: 168/168 (baseline 164/164 + 4 new pinning tests); clippy and fmt clean.
+
 - **1. No `instructions`.**
   - The highest-leverage gap: every client session currently meets mesmer as a bare tool list, and this server's rules are safety rules — consent before delivery, grants separate and default-off, widening never in-session, revocation total, refusals final.
   - A caller that does not know them learns them by hitting refusals, on the one surface in the fleet where a misunderstood call is a consent failure, not a nuisance.
