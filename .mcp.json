@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mesmer": {
+      "type": "socket-activated",
+      "command": "/opt/mesmer/bin/mesmer",
+      "args": [],
+      "socket": "/run/user/1000/mesmer.sock",
+      "activation": "systemd user socket activation (mesmer.socket -> mesmer@.service)",
+      "protocolEra": "2026-07-28"
+    }
+  }
+}
