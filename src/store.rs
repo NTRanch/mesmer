@@ -363,6 +363,8 @@ pub struct DisclosureRecord<'a> {
 pub struct Store {
     root: PathBuf,
     state_root: PathBuf,
+    profile_file_bytes_max: u64,
+    playlist_file_bytes_max: u64,
 }
 
 impl Store {
@@ -391,7 +393,21 @@ impl Store {
             .map_err(|e| io_error("cannot create data dir", &e))?;
         fs::create_dir_all(&state_root).map_err(|e| io_error("cannot create state dir", &e))?;
         migrate_disclosure_log(&root, &state_root)?;
-        Ok(Store { root, state_root })
+        Ok(Store {
+            root,
+            state_root,
+            profile_file_bytes_max: PROFILE_FILE_BYTES_MAX,
+            playlist_file_bytes_max: PLAYLIST_FILE_BYTES_MAX,
+        })
+    }
+
+    /// Override the per-file read limits (the config file's
+    /// `profile_file_bytes_max` / `playlist_file_bytes_max`).
+    /// The compiled-in maxima remain the defaults.
+    pub fn with_limits(mut self, profile_file_bytes_max: u64, playlist_file_bytes_max: u64) -> Store {
+        self.profile_file_bytes_max = profile_file_bytes_max;
+        self.playlist_file_bytes_max = playlist_file_bytes_max;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -423,10 +439,10 @@ impl Store {
             Err(e) => return Err(io_error("cannot open profile", &e)),
         };
         let mut bytes = Vec::new();
-        file.take(PROFILE_FILE_BYTES_MAX + 1)
+        file.take(self.profile_file_bytes_max + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| io_error("cannot read profile", &e))?;
-        if bytes.len() as u64 > PROFILE_FILE_BYTES_MAX {
+        if bytes.len() as u64 > self.profile_file_bytes_max {
             return Err(MesmerError::new(
                 "MESMER-STORE-CORRUPT",
                 "profile file too large",
@@ -505,10 +521,10 @@ impl Store {
             Err(e) => return Err(io_error("cannot open playlist", &e)),
         };
         let mut bytes = Vec::new();
-        file.take(PLAYLIST_FILE_BYTES_MAX + 1)
+        file.take(self.playlist_file_bytes_max + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| io_error("cannot read playlist", &e))?;
-        if bytes.len() as u64 > PLAYLIST_FILE_BYTES_MAX {
+        if bytes.len() as u64 > self.playlist_file_bytes_max {
             return Err(MesmerError::new(
                 "MESMER-STORE-CORRUPT",
                 "playlist file too large",

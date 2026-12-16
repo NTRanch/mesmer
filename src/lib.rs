@@ -21,6 +21,7 @@
 
 pub mod app;
 pub mod canon;
+pub mod config;
 pub mod consent;
 pub mod error;
 pub mod gate;
